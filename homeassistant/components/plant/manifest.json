@@ -3,6 +3,8 @@
   "name": "Plant Monitor",
   "after_dependencies": ["recorder"],
   "codeowners": [],
+  "config_flow": true,
   "documentation": "https://www.home-assistant.io/integrations/plant",
+  "integration_type": "helper",
   "quality_scale": "internal"
 }

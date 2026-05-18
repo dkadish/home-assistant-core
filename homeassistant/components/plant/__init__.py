@@ -1,8 +1,4 @@
-"""Support for monitoring plants.
-
-DEVELOPMENT OF THE PLANT INTEGRATION IS FROZEN
-PENDING A DESIGN EVALUATION.
-"""
+"""Support for monitoring plants."""
 
 from collections import deque
 from contextlib import suppress
@@ -13,8 +9,10 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.components.recorder import get_instance, history
+from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
 from homeassistant.const import (
     ATTR_UNIT_OF_MEASUREMENT,
+    CONF_NAME,
     CONF_SENSORS,
     LIGHT_LUX,
     PERCENTAGE,
@@ -39,8 +37,10 @@ from homeassistant.helpers.entity_component import EntityComponent
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
+from homeassistant.util.hass_dict import HassKey
 
 from .const import (
+    ALL_SENSOR_CONF_KEYS,
     ATTR_DICT_OF_UNITS_OF_MEASUREMENT,
     ATTR_MAX_BRIGHTNESS_HISTORY,
     ATTR_PROBLEM,
@@ -55,6 +55,11 @@ from .const import (
     CONF_MIN_CONDUCTIVITY,
     CONF_MIN_MOISTURE,
     CONF_MIN_TEMPERATURE,
+    CONF_SENSOR_BATTERY_LEVEL,
+    CONF_SENSOR_BRIGHTNESS,
+    CONF_SENSOR_CONDUCTIVITY,
+    CONF_SENSOR_MOISTURE,
+    CONF_SENSOR_TEMPERATURE,
     DEFAULT_CHECK_DAYS,
     DEFAULT_MAX_CONDUCTIVITY,
     DEFAULT_MAX_MOISTURE,
@@ -72,12 +77,20 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-CONF_SENSOR_BATTERY_LEVEL = READING_BATTERY
-CONF_SENSOR_MOISTURE = READING_MOISTURE
-CONF_SENSOR_CONDUCTIVITY = READING_CONDUCTIVITY
-CONF_SENSOR_TEMPERATURE = READING_TEMPERATURE
-CONF_SENSOR_BRIGHTNESS = READING_BRIGHTNESS
+DATA_COMPONENT: HassKey[EntityComponent[Plant]] = HassKey(DOMAIN)
 
+_THRESHOLD_CONF_KEYS = (
+    CONF_MIN_BATTERY_LEVEL,
+    CONF_MIN_TEMPERATURE,
+    CONF_MAX_TEMPERATURE,
+    CONF_MIN_MOISTURE,
+    CONF_MAX_MOISTURE,
+    CONF_MIN_CONDUCTIVITY,
+    CONF_MAX_CONDUCTIVITY,
+    CONF_MIN_BRIGHTNESS,
+    CONF_MAX_BRIGHTNESS,
+    CONF_CHECK_DAYS,
+)
 
 SCHEMA_SENSORS = vol.Schema(
     {
@@ -114,28 +127,63 @@ PLANT_SCHEMA = vol.Schema(
 CONFIG_SCHEMA = vol.Schema({DOMAIN: {cv.string: PLANT_SCHEMA}}, extra=vol.ALLOW_EXTRA)
 
 
+@callback
+def _async_get_component(hass: HomeAssistant) -> EntityComponent[Plant]:
+    """Get (or create) the Plant EntityComponent."""
+    if (component := hass.data.get(DATA_COMPONENT)) is None:
+        component = hass.data[DATA_COMPONENT] = EntityComponent[Plant](
+            _LOGGER, DOMAIN, hass
+        )
+    return component
+
+
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up the Plant component."""
-    component = EntityComponent[Plant](_LOGGER, DOMAIN, hass)
+    _async_get_component(hass)
 
-    entities = []
-    for plant_name, plant_config in config[DOMAIN].items():
-        _LOGGER.info("Added plant %s", plant_name)
-        entity = Plant(plant_name, plant_config)
-        entities.append(entity)
+    for plant_name, plant_config in config.get(DOMAIN, {}).items():
+        flat_options: dict[str, Any] = {CONF_NAME: plant_name}
+        for sensor_key, entity_id in plant_config.get(CONF_SENSORS, {}).items():
+            flat_options[sensor_key] = entity_id
+        for key in _THRESHOLD_CONF_KEYS:
+            if key in plant_config:
+                flat_options[key] = plant_config[key]
+        hass.async_create_task(
+            hass.config_entries.flow.async_init(
+                DOMAIN,
+                context={"source": SOURCE_IMPORT},
+                data=flat_options,
+            )
+        )
 
-    await component.async_add_entities(entities)
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up Plant Monitor from a config entry."""
+    opts = entry.options
+    sensors = {key: opts[key] for key in ALL_SENSOR_CONF_KEYS if opts.get(key)}
+    config: dict[str, Any] = {CONF_SENSORS: sensors}
+    for key in _THRESHOLD_CONF_KEYS:
+        if key in opts:
+            config[key] = opts[key]
+
+    plant = Plant(opts[CONF_NAME], config, unique_id=entry.entry_id)
+    entry.runtime_data = plant
+    await _async_get_component(hass).async_add_entities([plant])
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Unload a Plant config entry."""
+    await entry.runtime_data.async_remove()
     return True
 
 
 class Plant(Entity):
     """Plant monitors the well-being of a plant.
 
-    It also checks the measurements against
-    configurable min and max values.
-
-    DEVELOPMENT OF THE PLANT INTEGRATION IS FROZEN
-    PENDING A DESIGN EVALUATION.
+    It also checks the measurements against configurable min and max values.
     """
 
     _attr_should_poll = False
@@ -167,27 +215,31 @@ class Plant(Entity):
         },
     }
 
-    def __init__(self, name, config):
+    def __init__(
+        self, name: str, config: dict[str, Any], unique_id: str | None = None
+    ) -> None:
         """Initialize the Plant component."""
         self._config = config
-        self._sensormap = {}
-        self._readingmap = {}
-        self._unit_of_measurement = {}
-        for reading, entity_id in config["sensors"].items():
+        self._sensormap: dict[str, str] = {}
+        self._readingmap: dict[str, str] = {}
+        self._unit_of_measurement: dict[str, str] = {}
+        for reading, entity_id in config[CONF_SENSORS].items():
             self._sensormap[entity_id] = reading
             self._readingmap[reading] = entity_id
-        self._state = None
+        self._state: str | None = None
         self._name = name
-        self._battery = None
-        self._moisture = None
-        self._conductivity = None
-        self._temperature = None
-        self._brightness = None
+        self._battery: str | int | None = None
+        self._moisture: str | int | None = None
+        self._conductivity: str | int | None = None
+        self._temperature: str | float | None = None
+        self._brightness: str | int | None = None
         self._problems = PROBLEM_NONE
+        self._unsub_track: Any = None
+        self._attr_unique_id = unique_id
 
-        self._conf_check_days = 3  # default check interval: 3 days
-        if CONF_CHECK_DAYS in self._config:
-            self._conf_check_days = self._config[CONF_CHECK_DAYS]
+        self._conf_check_days = int(
+            self._config.get(CONF_CHECK_DAYS, DEFAULT_CHECK_DAYS)
+        )
         self._brightness_history = DailyHistory(self._conf_check_days)
 
     @callback
@@ -240,7 +292,7 @@ class Plant(Entity):
             )
         self._update_state()
 
-    def _update_state(self):
+    def _update_state(self) -> None:
         """Update the state of the class based sensor data."""
         result = []
         for sensor_name in self._sensormap.values():
@@ -270,7 +322,9 @@ class Plant(Entity):
         _LOGGER.debug("New data processed")
         self.async_write_ha_state()
 
-    def _check_min(self, sensor_name, value, params):
+    def _check_min(
+        self, sensor_name: str, value: Any, params: dict[str, Any]
+    ) -> str | None:
         """If configured, check the value against the defined minimum value."""
         if "min" in params and params["min"] in self._config:
             min_value = self._config[params["min"]]
@@ -278,7 +332,9 @@ class Plant(Entity):
                 return f"{sensor_name} low"
         return None
 
-    def _check_max(self, sensor_name, value, params):
+    def _check_max(
+        self, sensor_name: str, value: Any, params: dict[str, Any]
+    ) -> str | None:
         """If configured, check the value against the defined maximum value."""
         if "max" in params and params["max"] in self._config:
             max_value = self._config[params["max"]]
@@ -286,16 +342,15 @@ class Plant(Entity):
                 return f"{sensor_name} high"
         return None
 
-    async def async_added_to_hass(self):
+    async def async_added_to_hass(self) -> None:
         """After being added to hass, load from history."""
         if "recorder" in self.hass.config.components:
-            # only use the database if it's configured
             await get_instance(self.hass).async_add_executor_job(
                 self._load_history_from_db
             )
             self.async_write_ha_state()
 
-        async_track_state_change_event(
+        self._unsub_track = async_track_state_change_event(
             self.hass, list(self._sensormap), self._state_changed_event
         )
 
@@ -303,12 +358,17 @@ class Plant(Entity):
             if (state := self.hass.states.get(entity_id)) is not None:
                 self.state_changed(entity_id, state)
 
-    def _load_history_from_db(self):
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel state-change subscriptions before removal."""
+        if self._unsub_track is not None:
+            self._unsub_track()
+            self._unsub_track = None
+
+    def _load_history_from_db(self) -> None:
         """Load the history of the brightness values from the database.
 
         This only needs to be done once during startup.
         """
-
         start_date = dt_util.utcnow() - timedelta(days=self._conf_check_days)
         entity_id = self._readingmap.get(READING_BRIGHTNESS)
         if entity_id is None:
@@ -326,8 +386,6 @@ class Plant(Entity):
             no_attributes=True,
         )
         for state in history_list.get(lower_entity_id, []):
-            # filter out all None, NaN and "unknown" states
-            # only keep real values
             with suppress(ValueError):
                 self._brightness_history.add_measurement(
                     int(state.state), state.last_updated
@@ -336,12 +394,12 @@ class Plant(Entity):
         _LOGGER.debug("Initializing from database completed")
 
     @property
-    def name(self):
+    def name(self) -> str:
         """Return the name of the sensor."""
         return self._name
 
     @property
-    def state(self):
+    def state(self) -> str | None:
         """Return the state of the entity."""
         return self._state
 
@@ -371,19 +429,16 @@ class DailyHistory:
     """Stores one measurement per day for a maximum number of days.
 
     At the moment only the maximum value per day is kept.
-
-    DEVELOPMENT OF THE PLANT INTEGRATION IS FROZEN
-    PENDING A DESIGN EVALUATION.
     """
 
-    def __init__(self, max_length):
+    def __init__(self, max_length: int) -> None:
         """Create new DailyHistory with a maximum length of the history."""
         self.max_length = max_length
-        self._days = None
-        self._max_dict = {}
-        self.max = None
+        self._days: deque | None = None
+        self._max_dict: dict[Any, float] = {}
+        self.max: float | None = None
 
-    def add_measurement(self, value, timestamp=None):
+    def add_measurement(self, value: Any, timestamp: datetime | None = None) -> None:
         """Add a new measurement for a certain day."""
         day = (timestamp or datetime.now()).date()
         if not isinstance(value, (int, float)):
@@ -402,11 +457,12 @@ class DailyHistory:
 
         self.max = max(self._max_dict.values())
 
-    def _add_day(self, day, value):
+    def _add_day(self, day: Any, value: Any) -> None:
         """Add a new day to the history.
 
         Deletes the oldest day, if the queue becomes too long.
         """
+        assert self._days is not None
         if len(self._days) == self.max_length:
             oldest = self._days.popleft()
             del self._max_dict[oldest]
